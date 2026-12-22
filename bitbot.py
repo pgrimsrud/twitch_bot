@@ -38,9 +38,24 @@ CA_CERT = "fullchain.pem"
 CA_KEY = "privkey.pem"
 
 # In order to access private data via the Twitch API a client-id and access token is required
-# see https://github.com/justintv/Twitch-API/blob/master/authentication.md for instructions
+# see https://dev.twitch.tv/docs/authentication/ for instructions
 # you will need to register your app to get a client-id then have a user (yourself) authorize access to your account when authorized you will recieve an access token.
 # you will also need to find your user id (which is an actual number not your handle)
+# If you need to update the scope of things authorized to be updated you will need to get a new token by going to a URL like this:
+# https://id.twitch.tv/oauth2/authorize?client_id=<client id>&force_verify=true&response_type=token&redirect_uri=http://localhost&scope=channel%3Aread%3Asubscriptions+bits%3Aread+channel%3Aread%3Ahype_train+channel%3Amanage%3Abroadcast+channel%3Amanage%3Araids&state=bitbot
+# broken down:
+# https://id.twitch.tv/oauth2/authorize
+#     ?client_id=<client id>
+#     &force_verify=true
+#     &response_type=token
+#     &redirect_uri=http://localhost
+#     &scope=
+#         channel%3Aread%3Asubscriptions
+#         +bits%3Aread
+#         +channel%3Aread%3Ahype_train
+#         +channel%3Amanage%3Abroadcast
+#         +channel%3Amanage%3Araids
+#     &state=bitbot
 APP_NAME = "Redacted app name"
 USER_ID = "Redacted user ID"
 CLIENT_ID = "Redacted client ID"
@@ -214,12 +229,12 @@ bitInfo = {'link_7777_total_bits': 0}
 
 
 LiveAlertTimeout = 300*8
-LiveAlertListLength = 22
+LiveAlertListLength = 21
 LiveAlertList = [0 for i in range(LiveAlertListLength)]
 LiveAlertList[0] =  {'game':'Star Wars: The Empire Strikes Back'}
 LiveAlertList[1] =  {'game':'Time Lord'}
 LiveAlertList[2] =  {'game':'Legend of the Ghost Lion'}
-LiveAlertList[3] =  {'game':'Barbie'}
+LiveAlertList[3] =  {'game':'Fire \'n Ice'}
 LiveAlertList[4] =  {'game':'Pwn Adventure Z'}
 LiveAlertList[5] =  {'game':'Track & Field II'}
 LiveAlertList[6] =  {'game':'Town & Country Surf Designs: Wood & Water Rage'}
@@ -237,7 +252,7 @@ LiveAlertList[17] = {'game':'Chicken of the Farm'}
 LiveAlertList[18] = {'game':'Arkanoid'}
 LiveAlertList[19] = {'game':'Batman: The Video Game'}
 LiveAlertList[20] = {'game':'Project Blue'}
-LiveAlertList[21] = {'game':'Fire \'n Ice'}
+#LiveAlertList[21] = {'game':'Barbie'}
 #LiveAlertList[11] = {'game':'Zelda II: The Adventure of Link'}
 
 NesImageCount = 301
@@ -402,7 +417,7 @@ NesImageLibrary[156] = {'name':'Deadly Towers',                                 
 NesImageLibrary[157] = {'name':'Defender II',                                                 'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\158.bmp',    'pixels':0 }
 NesImageLibrary[158] = {'name':'Defender of the Crown',                                       'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\159.bmp',    'pixels':0 }
 NesImageLibrary[159] = {'name':'Defenders of Dynatron City',                                  'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\160.bmp',    'pixels':0 }
-NesImageLibrary[160] = {'name':'D\u00E9j\u00E1 Vu',                                                     'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\161.bmp',    'pixels':0 }
+NesImageLibrary[160] = {'name':'D\u00E9j\u00E1 Vu',                                           'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\161.bmp',    'pixels':0 }
 NesImageLibrary[161] = {'name':'Demon Sword',                                                 'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\162.bmp',    'pixels':0 }
 NesImageLibrary[162] = {'name':'Desert Commander',                                            'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\163.bmp',    'pixels':0 }
 NesImageLibrary[163] = {'name':'Destination Earthstar',                                       'file':'C:\\Users\pgrimsrud\\NES\\bot\img\\164.bmp',    'pixels':0 }
@@ -980,7 +995,7 @@ class SearchThread (threading.Thread):
                     search_result = SearchGame(theGame['game'])
                     #print(search_result)
                     #if 'channel' in search_result:
-                    if search_result['data']:
+                    if 'data' in search_result:
                         for chan in search_result['data']:
                             #print(chan)
                             if repr(str(theGame['game'])) == repr(chan['game_name']):
@@ -1081,18 +1096,18 @@ class IrcThread (threading.Thread):
                 if match:
                     s.send("PONG :tmi.twitch.tv\r\n".encode("utf-8"))
 
-                #if 'bits' in meta_dict:
-                    #message = "PRIVMSG #link_7777:" + meta_dict['display-name'] + " thank you for the " + meta_dict['bits'] + " bits!\r\n"
-                    #s.send(message.encode("utf-8"))
-                    #if 'sent-ts' in meta_dict:
-                    #    #print('sent-ts')
-                    #    UpdateBits(meta_dict['sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
-                    #elif 'tmi-sent-ts' in meta_dict:
-                    #    #print('tmi-sent-ts')
-                    #    UpdateBits(meta_dict['tmi-sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
-                    #else:
-                    #    #print('none')
-                    #    UpdateBits('0', meta_dict['display-name'], int(meta_dict['bits']))
+                if 'bits' in meta_dict:
+                    message = "PRIVMSG #link_7777:" + meta_dict['display-name'] + " thank you for the " + meta_dict['bits'] + " bits!\r\n"
+                    s.send(message.encode("utf-8"))
+                    if 'sent-ts' in meta_dict:
+                        #print('sent-ts')
+                        UpdateBits(meta_dict['sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
+                    elif 'tmi-sent-ts' in meta_dict:
+                        #print('tmi-sent-ts')
+                        UpdateBits(meta_dict['tmi-sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
+                    else:
+                        #print('none')
+                        UpdateBits('0', meta_dict['display-name'], int(meta_dict['bits']))
 
                 match = re.search('jtv\!.*link_7777 :(.*) is now auto.*to (.*) viewers', line)
                 if match:
@@ -1106,6 +1121,10 @@ class IrcThread (threading.Thread):
                 if match:
                     #print(match.group(0))
                     bitnes.host_alert(match.group(1), 0, False)
+
+                if 'msg-id' in meta_dict:
+                    if meta_dict['msg-id'] == 'raid':
+                        bitnes.add_notification([meta_dict['display-name'], meta_dict['msg-param-viewerCount'] + " viewer RAID!"])
 
                 #if 'msg-id' in meta_dict:
                 #    if meta_dict['msg-id'] == 'sub' or meta_dict['msg-id'] == 'resub':
@@ -1129,7 +1148,7 @@ class IrcThread (threading.Thread):
 
                 match = re.search('^\!commands', data)
                 if match:
-                    message = "PRIVMSG #link_7777 :Commands: !new !title !time !left !remaining !mute !unmute !host !unhost !notification"
+                    message = "PRIVMSG #link_7777 :Commands: !new !title !time !left !remaining !mute !unmute !raid !unraid !timeout !notification"
 
                     command_list = open("irc_commands.txt")
                     for cmd in command_list.readlines():
@@ -1181,15 +1200,20 @@ class IrcThread (threading.Thread):
                         bitnes.unmute()
                         s.send("PRIVMSG #link_7777 :Widget unmuted\r\n".encode("utf-8"))
 
-                    match = re.search('^\!host\s(.*)', data)
+                    match = re.search('^\!raid\s(.*)', data)
                     if match:
-                        s.send(("PRIVMSG #link_7777 :/host " + match.group(1) + "\r\n").encode("utf-8"))
-                        s.send(("PRIVMSG #link_7777 :Now hosting " + match.group(1) + "\r\n").encode("utf-8"))
+                        result = Raid(match.group(1))
+                        s.send(("PRIVMSG #link_7777 :Raid started at " + result + "\r\n").encode("utf-8"))
 
-                    match = re.search('^\!unhost', data)
+                    match = re.search('^\!unraid', data)
                     if match:
-                        s.send("PRIVMSG #link_7777 :/unhost\r\n".encode("utf-8"))
-                        s.send("PRIVMSG #link_7777 :Exited host mode\r\n".encode("utf-8"))
+                        s.send("PRIVMSG #link_7777 :/unraid\r\n".encode("utf-8"))
+                        s.send("PRIVMSG #link_7777 :Exited raid mode\r\n".encode("utf-8"))
+
+                    match = re.search('^\!timeout\s(.*)\s(.*)', data)
+                    if match:
+                        s.send(("PRIVMSG #link_7777 :/timeout " + match.group(1) + " " + match.group(2) + "\r\n").encode("utf-8"))
+                        s.send(("PRIVMSG #link_7777 :" + match.group(1) + " timed out for " + match.group(2) + "seconds\r\n").encode("utf-8"))
 
                 match = re.search('^\!title$', data)
                 if match:
@@ -1764,7 +1788,7 @@ def GetAppAccessToken():
     info = { 'client_id': CLIENT_ID,
              'client_secret': SUB_SECRET,
              'grant_type': 'client_credentials',
-             'scope': 'channel:read:subscriptions bits:read channel:read:hype_train channel:manage:broadcast'
+             'scope': 'channel:read:subscriptions bits:read channel:read:hype_train channel:manage:broadcast channel:manage:raids'
            }
     data = urllib.parse.urlencode(info).encode("utf-8")
     req = urllib.request.Request('https://id.twitch.tv/oauth2/token', data)
@@ -1825,6 +1849,39 @@ def NewRequestNotifications(sub_type):
         print(res.info())
         print(res.read())
     print("Requested %s\n" % sub_type)
+
+def GetUserId(user):
+    req = urllib.request.Request('https://api.twitch.tv/helix/users?login=' + user)
+    req.add_header('Client-ID', CLIENT_ID)
+    req.add_header('Authorization',"Bearer " + ACCESS_TOKEN)
+    req.get_method = lambda: 'GET'
+    res =''
+    try:
+        res = urllib.request.urlopen(req)
+        str_data = res.read().decode('utf-8')
+        json_data = json.loads(str_data)
+        return json_data['data'][0]['id']
+    except urllib.error.HTTPError as e:
+        print(e.read())
+        print(e.read().decode())
+        print(res.read())
+
+def Raid(target):
+    target_id = GetUserId(target)
+    req = urllib.request.Request('https://api.twitch.tv/helix/raids?from_broadcaster_id=' + USER_ID + '&to_broadcaster_id=' + target_id)
+    req.add_header('Client-Id', CLIENT_ID)
+    req.add_header('Authorization',"Bearer " + ACCESS_TOKEN)
+    req.get_method = lambda: 'POST'
+    res =''
+    try:
+        res = urllib.request.urlopen(req)
+        str_data = res.read().decode('utf-8')
+        json_data = json.loads(str_data)
+        return json_data['data'][0]['created_at']
+    except urllib.error.HTTPError as e:
+        print(e.read())
+        print(e.read().decode())
+        print(res.read())
 
 
 def UpdateChannel(info):
@@ -1897,7 +1954,7 @@ def GetTime():
         return None
 
     if stream["data"][0]["type"] == "live":
-        return stream["data"][0]["stream"]["started_at"]
+        return stream["data"][0]["started_at"]
     else:
         return None
 
@@ -1930,7 +1987,6 @@ def LogBits(epoch, user, count):
 
 def SearchGame(game):
     req = urllib.request.Request('https://api.twitch.tv/helix/search/channels?query=' + urllib.parse.quote_plus(game) + '&live_only=true')
-    print(req)
     req.add_header('Client-ID', CLIENT_ID)
     req.add_header('Authorization',"Bearer " + ACCESS_TOKEN)
     req.get_method = lambda: 'GET'
