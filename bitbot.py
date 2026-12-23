@@ -1,6 +1,5 @@
 # coding: utf-8
 #IRC BOT
-# port 8100
 
 import sys
 import socket
@@ -14,35 +13,20 @@ import urllib.request
 import json
 import select
 import time
-import http.server
 #import cgi
 import random
-import hmac
-import hashlib
-import ssl
 import smtplib
+import websocket  # pip install websocket-client
+import collections
 from subprocess import call
 #import asyncio
-#from aiohttp import web
-
-SERVER_IP = "Redacted server IP"
-EXTERNAL_IP = "Redacted external IP"
-EXTERNAL_ADDRESS = "https://" + EXTERNAL_IP
-SERVER_PORT = "8100" #twitch now requires https on port 443, but I forwarded to 8100 in my router settings
-SUB_SECRET = "Redacted subscription secret"
-
-#certbot from letsencrypt required to get certificates for the secure connection for incoming alerts we're subscribed to
-#note that you must have control of your IP and you must have a domain that points to it for certbot to give you certificates
-DOMAIN = "Redacted domain name"
-CA_CERT = "fullchain.pem"
-CA_KEY = "privkey.pem"
 
 # In order to access private data via the Twitch API a client-id and access token is required
 # see https://dev.twitch.tv/docs/authentication/ for instructions
 # you will need to register your app to get a client-id then have a user (yourself) authorize access to your account when authorized you will recieve an access token.
 # you will also need to find your user id (which is an actual number not your handle)
 # If you need to update the scope of things authorized to be updated you will need to get a new token by going to a URL like this:
-# https://id.twitch.tv/oauth2/authorize?client_id=<client id>&force_verify=true&response_type=token&redirect_uri=http://localhost&scope=channel%3Aread%3Asubscriptions+bits%3Aread+channel%3Aread%3Ahype_train+channel%3Amanage%3Abroadcast+channel%3Amanage%3Araids&state=bitbot
+# https://id.twitch.tv/oauth2/authorize?client_id=<client id>&force_verify=true&response_type=token&redirect_uri=http://localhost&scope=channel%3Aread%3Asubscriptions+bits%3Aread+channel%3Aread%3Ahype_train+channel%3Amanage%3Abroadcast+channel%3Amanage%3Araids+moderator%3Aread%3Afollowers&state=bitbot
 # broken down:
 # https://id.twitch.tv/oauth2/authorize
 #     ?client_id=<client id>
@@ -55,162 +39,261 @@ CA_KEY = "privkey.pem"
 #         +channel%3Aread%3Ahype_train
 #         +channel%3Amanage%3Abroadcast
 #         +channel%3Amanage%3Araids
+#         +moderator%3Aread%3Afollowers
 #     &state=bitbot
 APP_NAME = "Redacted app name"
 USER_ID = "Redacted user ID"
 CLIENT_ID = "Redacted client ID"
 ACCESS_TOKEN = "Redacted access token"
-AppAccessToken = ''
+
+# no network call is allowed to hang forever
+socket.setdefaulttimeout(20)
+
+irc_sock = None
+irc_lock = threading.Lock()
+seen_ids = collections.deque(maxlen=500)
+
+def irc_send(data):
+    # one message per call, so event text can't smuggle in extra IRC commands
+    line = data.rstrip(b"\r\n").replace(b"\r", b" ").replace(b"\n", b" ") + b"\r\n"
+    with irc_lock:
+        if irc_sock is None:
+            print("IRC down, dropped: %r" % line[:80])
+            return
+        try:
+            irc_sock.sendall(line)
+        except OSError as e:
+            print("IRC send failed: %r" % e)
 
 
 
-class TwitchRequestHandler(http.server.BaseHTTPRequestHandler):
-    def do_HEAD(self):
-        print("Head!")
+def handle_event(payload):
+    global bitnes
+    jsondata = payload
+    sub_type = payload['subscription']['type']
+    print(payload)
+    if(sub_type == 'channel.follow'):
+        print("New Follower %s\n" % jsondata['event']['user_name'])
+        bitnes.add_notification([jsondata['event']['user_name'], "is now following!"])
+        follow_message = "PRIVMSG #link_7777 :%s is now following!\r\n" % (jsondata['event']['user_name'])
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.subscribe'):
+        print("New Subscriber %s\n" % jsondata['event']['user_name'])
+        bitnes.add_notification([jsondata['event']['user_name'], " subscribed at tier " + jsondata['event']['tier']])
+        follow_message = "PRIVMSG #link_7777 :%s subscribed at tier %s!\r\n" % (jsondata['event']['user_name'], jsondata['event']['tier'])
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.subscription.gift'):
+        gifter = 'Anonymous'
+        if(jsondata['event']['is_anonymous'] == 0):
+            gifter = jsondata['event']['user_name']
+        count = jsondata['event']['total']
+        tier = jsondata['event']['tier']
+        print("New Sub Gift %s %s %s\n" % (gifter, count, tier))
+        bitnes.add_notification([gifter, " gifted %s tier %s subs" % (count, tier)])
+        follow_message = "PRIVMSG #link_7777 :%s gifted %s tier %s subs!\r\n" % (gifter, count, tier)
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.subscription.message'):
+        print("New Sub message %s\n" % jsondata['event']['user_name'])
+        bitnes.add_notification([jsondata['event']['user_name'], " subscribed at tier " + jsondata['event']['tier']])
+        follow_message = "PRIVMSG #link_7777 :%s subscribed at tier %s!\r\n" % (jsondata['event']['user_name'], jsondata['event']['tier'])
+        irc_send(follow_message.encode("utf-8"))
+        follow_message = "PRIVMSG #link_7777 :Sub message: %s\r\n" % (jsondata['event']['message']['text'])
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.cheer'):
+        cheerer = 'Anonymous'
+        if(jsondata['event']['is_anonymous'] == 0):
+            cheerer = jsondata['event']['user_name']
+        bits = jsondata['event']['bits']
+        print("New Cheer %s %s\n" % (cheerer, bits))
+        UpdateBits(jsondata['subscription']['created_at'], cheerer, bits)
+    elif(sub_type == 'channel.raid'):
+        raider = jsondata['event']['from_broadcaster_user_name']
+        viewers = jsondata['event']['viewers']
+        print("New Raid %s %s\n" % (raider, viewers))
+        bitnes.add_notification([raider, " raided with %s viewers" % viewers])
+        follow_message = "PRIVMSG #link_7777 :%s raided with %s viewers!\r\n" % (raider, viewers)
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.hype_train.begin'):
+        total = jsondata['event']['total']
+        progress = jsondata['event']['progress']
+        goal = jsondata['event']['goal']
+        expires = jsondata['event']['expires_at']
+        contributor = (jsondata['event'].get('top_contributions') or [{}])[0].get('user_name', 'n/a')
+        print("hype train begin %s, %s, %s, %s, %s" % (total, progress, goal, expires, contributor))
+        bitnes.add_notification(["Hype Train Begin", "%s/%s points" % (progress, goal), contributor])
+        follow_message = "PRIVMSG #link_7777 :Hype Train Begin! level progress %s/%s points. %s points total. contributor %s. Expires %s." % (progress, goal, total, contributor, expires)
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.hype_train.progress'):
+        level = jsondata['event']['level']
+        total = jsondata['event']['total']
+        progress = jsondata['event']['progress']
+        goal = jsondata['event']['goal']
+        expires = jsondata['event']['expires_at']
+        contributor = (jsondata['event'].get('top_contributions') or [{}])[0].get('user_name', 'n/a')
+        print("hype train progress %s, %s, %s, %s, %s, %s" % (level, total, progress, goal, expires, contributor))
+        bitnes.add_notification(["Hype Train %s" %(level), "%s/%s points" % (progress, goal), contributor])
+        follow_message = "PRIVMSG #link_7777 :Hype Train! level %s progress %s/%s points. %s points total. contributor %s. Expires %s." % (level, progress, goal, total, contributor, expires)
+        irc_send(follow_message.encode("utf-8"))
+    elif(sub_type == 'channel.hype_train.end'):
+        level = jsondata['event']['level']
+        total = jsondata['event']['total']
+        started = jsondata['event']['started_at']
+        ended = jsondata['event']['ended_at']
+        cooldown = jsondata['event']['cooldown_ends_at']
+        print("hype train end %s, %s, %s, %s, %s" % (level, total, started, ended, cooldown))
+        bitnes.add_notification(["Hype Train End", "%s points" % (total)])
+        follow_message = "PRIVMSG #link_7777 :Hype Train End! level %s. %s points total. Started %s Ended %s. Cooldown until %s" % (level, total, started, ended, cooldown)
+        irc_send(follow_message.encode("utf-8"))
 
-    def do_POST(self):
-        print("POST!")
-        global bitnes
+EVENTSUB_URL = "wss://eventsub.wss.twitch.tv/ws"
+SUBSCRIBE_URL = "https://api.twitch.tv/helix/eventsub/subscriptions"
 
-        header = self.headers.items()
-        print("Header:\n")
-        print(header)
-        length = self.headers['content-length']
-        data = self.rfile.read(int(length))
-        header_dict = {}
-        for item in header:
-            header_dict[item[0]] = item[1]
-        #jsonhead = json.loads(header)
-        if('Twitch-Eventsub-Message-Type' in header_dict):
-            jsondata = json.loads(data)
-            print(jsondata)
+# "python bitbot.py --test" listens to the Twitch CLI mock server instead of Twitch
+if '--test' in sys.argv:
+    EVENTSUB_URL = "ws://127.0.0.1:8080/ws"
+    SUBSCRIBE_URL = "http://127.0.0.1:8080/eventsub/subscriptions"
 
-            if(header_dict['Twitch-Eventsub-Message-Type'] == 'webhook_callback_verification'):
-                hmac_message = header_dict['Twitch-Eventsub-Message-Id'].encode('utf-8') + header_dict['Twitch-Eventsub-Message-Timestamp'].encode('utf-8') + data
-                signature = hmac.new(SUB_SECRET.encode('utf-8'), msg=hmac_message, digestmod=hashlib.sha256).hexdigest()
-                signature = 'sha256=' + signature
-                if(signature == header_dict['Twitch-Eventsub-Message-Signature']):
-                    print('Signature matched!')
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(jsondata['challenge'].encode('utf-8'))
-                else:
-                    self.send_response(0)
-                    self.end_headers()
-            else:
-                if(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.follow'):
-                    print("New Follower %s\n" % jsondata['event']['user_name'])
-                    bitnes.add_notification([jsondata['event']['user_name'], "is now following!"])
-                    follow_message = "PRIVMSG #link_7777 :%s is now following!\r\n" % (jsondata['event']['user_name'])
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.subscribe'):
-                    print("New Subscriber %s\n" % jsondata['event']['user_name'])
-                    bitnes.add_notification([jsondata['event']['user_name'], " subscribed at tier " + jsondata['event']['tier']])
-                    follow_message = "PRIVMSG #link_7777 :%s subscribed at tier %s!\r\n" % (jsondata['event']['user_name'], jsondata['event']['tier'])
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.subscription.gift'):
-                    gifter = 'Anonymous'
-                    if(jsondata['event']['is_anonymous'] == 0):
-                        gifter = jsondata['event']['user_name']
-                    count = jsondata['event']['total']
-                    tier = jsondata['event']['tier']
-                    print("New Sub Gift %s %s %s\n" % (gifter, count, tier))
-                    bitnes.add_notification([gifter, " gifted %s tier %s subs" % (count, tier)])
-                    follow_message = "PRIVMSG #link_7777 :%s gifted %s tier %s subs!\r\n" % (gifter, count, tier)
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.subscription.message'):
-                    print("New Sub message %s\n" % jsondata['event']['user_name'])
-                    bitnes.add_notification([jsondata['event']['user_name'], " subscribed at tier " + jsondata['event']['tier']])
-                    follow_message = "PRIVMSG #link_7777 :%s subscribed at tier %s!\r\n" % (jsondata['event']['user_name'], jsondata['event']['tier'])
-                    s.send(follow_message.encode("utf-8"))
-                    follow_message = "PRIVMSG #link_7777 :Sub message: %s\r\n" % (jsondata['event']['message']['text'])
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.cheer'):
-                    cheerer = 'Anonymous'
-                    if(jsondata['event']['is_anonymous'] == 0):
-                        cheerer = jsondata['event']['user_name']
-                    bits = jsondata['event']['bits']
-                    print("New Cheer %s %s\n" % (cheerer, bits))
-                    UpdateBits(jsondata['subscription']['created_at'], cheerer, bits)
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.raid'):
-                    raider = jsondata['event']['from_broadcaster_user_name']
-                    viewers = jsondata['event']['viewers']
-                    print("New Raid %s %s\n" % (raider, viewers))
-                    bitnes.add_notification([raider, " raided with %s viewers" % viewers])
-                    follow_message = "PRIVMSG #link_7777 :%s raided with %s viewers!\r\n" % (raider, viewers)
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.hype_train.begin'):
-                    total = jsondata['event']['total']
-                    progress = jsondata['event']['progress']
-                    goal = jsondata['event']['goal']
-                    expires = jsondata['event']['expires_at']
-                    contributor = jsondata['event']['last_contributor']['user_name']
-                    print("hype train begin %s, %s, %s, %s, %s" % (total, progress, goal, expires, contributor))
-                    bitnes.add_notification(["Hype Train Begin", "%s/%s points" % (progress, goal), contributor])
-                    follow_message = "PRIVMSG #link_7777 :Hype Train Begin! level progress %s/%s points. %s points total. contributor %s. Expires %s." % (progress, goal, total, contributor, expires)
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.hype_train.progress'):
-                    level = jsondata['event']['level']
-                    total = jsondata['event']['total']
-                    progress = jsondata['event']['progress']
-                    goal = jsondata['event']['goal']
-                    expires = jsondata['event']['expires_at']
-                    contributor = jsondata['event']['last_contributor']['user_name']
-                    print("hype train progress %s, %s, %s, %s, %s, %s" % (level, total, progress, goal, expires, contributor))
-                    bitnes.add_notification(["Hype Train %s" %(level), "%s/%s points" % (progress, goal), contributor])
-                    follow_message = "PRIVMSG #link_7777 :Hype Train! level %s progress %s/%s points. %s points total. contributor %s. Expires %s." % (level, progress, goal, total, contributor, expires)
-                    s.send(follow_message.encode("utf-8"))
-                elif(header_dict['Twitch-Eventsub-Subscription-Type'] == 'channel.hype_train.end'):
-                    level = jsondata['event']['level']
-                    total = jsondata['event']['total']
-                    started = jsondata['event']['started_at']
-                    ended = jsondata['event']['ended_at']
-                    cooldown = jsondata['event']['cooldown_ends_at']
-                    print("hype train end %s, %s, %s, %s, %s" % (level, total, started, ended, cooldown))
-                    bitnes.add_notification(["Hype Train End", "%s points" % (total)])
-                    follow_message = "PRIVMSG #link_7777 :Hype Train End! level %s. %s points total. Started %s Ended %s. Cooldown until %s" % (level, total, started, ended, cooldown)
-                    s.send(follow_message.encode("utf-8"))
+# type: (version, scope the access token needs)
+WANTED_SUBS = {
+    'channel.follow': ('2', 'moderator:read:followers'),
+    'channel.subscribe': ('1', 'channel:read:subscriptions'),
+    'channel.subscription.gift': ('1', 'channel:read:subscriptions'),
+    'channel.subscription.message': ('1', 'channel:read:subscriptions'),
+    'channel.cheer': ('1', 'bits:read'),
+    'channel.raid': ('1', None),
+    'channel.hype_train.begin': ('2', 'channel:read:hype_train'),
+    'channel.hype_train.progress': ('2', 'channel:read:hype_train'),
+    'channel.hype_train.end': ('2', 'channel:read:hype_train'),
+}
 
-                self.send_response(200)
-                self.end_headers()
-        else:
-            #not from twitch
-            self.send_response(200)
-            self.end_headers()
+def CheckToken():
+    req = urllib.request.Request('https://id.twitch.tv/oauth2/validate')
+    req.add_header('Authorization', "OAuth " + ACCESS_TOKEN)
+    try:
+        info = json.loads(urllib.request.urlopen(req).read().decode('utf-8'))
+    except (OSError, ValueError) as e:
+        print("!!! Could not validate access token (expired?): %r" % e)
+        return
+    needed = set(scope for version, scope in WANTED_SUBS.values() if scope)
+    missing = needed - set(info.get('scopes') or [])
+    if missing:
+        print("!!! Access token is missing scopes: " + ", ".join(sorted(missing)))
+    if info.get('expires_in'):
+        print("Access token expires in %d days" % (info['expires_in'] // 86400))
 
-
-    def do_GET(self):
-        print("GET!")
-        header = self.headers.items()
-        data = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        print("Header:\n")
-        print(header)
-        print("Data:\n")
-        print(data)
-        print("Address:\n")
-        print(self.client_address)
-        print("Path:\n")
-        print(self.path)
-        #if 'hub.challenge' in data:
-        self.send_response(200)
-        self.end_headers()
-        #self.wfile.write(data['hub.challenge'][0].encode("utf-8"))
-
-
-class HttpThread (threading.Thread):
+class EventSubThread (threading.Thread):
     def __init__(self):
-        threading.Thread.__init__(self)
-        self.httpd = None
+        threading.Thread.__init__(self, daemon=True)
+        self.running = True
+        self.status = 'connecting'
+        self.missing = set(WANTED_SUBS)
 
     def stop(self):
-        print("http stop")
-        self.httpd.shutdown()
+        self.running = False
 
     def run(self):
-        self.httpd = http.server.HTTPServer((SERVER_IP, int(SERVER_PORT)), TwitchRequestHandler)
-        self.httpd.socket = ssl.wrap_socket(self.httpd.socket, certfile=CA_CERT, keyfile=CA_KEY, server_side=True)
-        print("Starting HTTP server\n")
-        self.httpd.serve_forever()
+        CheckToken()
+        delay = 1
+        while self.running:
+            started = time.time()
+            try:
+                self.session()
+            except Exception as e:
+                print("%s EventSub connection problem: %r" % (time.ctime(), e))
+            self.status = 'disconnected'
+            if not self.running:
+                break
+            delay = 1 if time.time() - started > 60 else min(delay * 2, 60)
+            print("EventSub reconnecting in %ds" % delay)
+            time.sleep(delay)
+
+    def connect(self, url):
+        ws = websocket.create_connection(url, timeout=15)
+        welcome = json.loads(ws.recv())
+        if welcome['metadata']['message_type'] != 'session_welcome':
+            ws.close()
+            raise OSError("no welcome from EventSub")
+        session = welcome['payload']['session']
+        # Twitch promises traffic at least this often
+        ws.settimeout(session['keepalive_timeout_seconds'] + 10)
+        return ws, session['id']
+
+    def subscribe(self, session_id):
+        for sub_type in sorted(self.missing):
+            key = 'to_broadcaster_user_id' if sub_type == 'channel.raid' else 'broadcaster_user_id'
+            condition = {key: USER_ID}
+            if sub_type == 'channel.follow':
+                condition['moderator_user_id'] = USER_ID
+            body = {'type': sub_type, 'version': WANTED_SUBS[sub_type][0], 'condition': condition,
+                    'transport': {'method': 'websocket', 'session_id': session_id}}
+            req = urllib.request.Request(SUBSCRIBE_URL, json.dumps(body).encode('utf-8'))
+            req.add_header('Client-ID', CLIENT_ID)
+            req.add_header('Authorization', "Bearer " + ACCESS_TOKEN)
+            req.add_header('Content-Type', "application/json")
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                self.missing.discard(sub_type)
+                print("Subscribed to " + sub_type)
+            except urllib.error.HTTPError as e:
+                if e.code == 409:   # already subscribed
+                    self.missing.discard(sub_type)
+                else:
+                    print("!!! Could not subscribe to %s: %s %s" % (sub_type, e.code, e.read()))
+            except OSError as e:
+                print("!!! Could not subscribe to %s: %r" % (sub_type, e))
+        self.status = '%d missing' % len(self.missing) if self.missing else ''
+
+    def session(self):
+        self.missing = set(WANTED_SUBS)
+        ws, session_id = self.connect(EVENTSUB_URL)
+        try:
+            self.subscribe(session_id)
+            retry_at = time.time() + 60
+            while self.running:
+                if self.missing and time.time() > retry_at:
+                    self.subscribe(session_id)
+                    retry_at = time.time() + 60
+                url = self.receive(ws)
+                if url:
+                    # planned move: subscriptions carry over, so don't resubscribe
+                    new_ws, session_id = self.connect(url)
+                    self.drain(ws)
+                    ws.close()
+                    ws = new_ws
+        finally:
+            ws.close()
+
+    def drain(self, ws):
+        # handle anything still waiting on the old connection
+        try:
+            ws.settimeout(1)
+            for i in range(50):
+                self.receive(ws)
+        except (OSError, websocket.WebSocketException):
+            pass
+
+    def receive(self, ws):
+        text = ws.recv()   # raises if the connection goes quiet or breaks
+        if not text:
+            raise OSError("EventSub closed the connection")
+        message = json.loads(text)
+        kind = message['metadata']['message_type']
+        payload = message['payload']
+        if kind == 'session_reconnect':
+            return payload['session']['reconnect_url']
+        if kind == 'revocation':
+            sub = payload['subscription']
+            print("!!! Twitch revoked %s: %s" % (sub['type'], sub['status']))
+            self.missing.add(sub['type'])
+            self.status = '%d missing' % len(self.missing)
+        elif kind == 'notification':
+            msg_id = message['metadata']['message_id']
+            if msg_id not in seen_ids:
+                seen_ids.append(msg_id)
+                try:
+                    handle_event(payload)
+                except Exception as e:
+                    print("Error handling event: %r" % e)
 
 
 class SoundThread (threading.Thread):
@@ -974,7 +1057,7 @@ NesImageLibrary[300] = {'name':'Jack Nicklaus\' Greatest 18 Holes of Major Champ
 
 class SearchThread (threading.Thread):
     def __init__(self):
-        threading.Thread.__init__(self)
+        threading.Thread.__init__(self, daemon=True)
         self.running = True
 
     def stop(self):
@@ -1014,224 +1097,260 @@ class SearchThread (threading.Thread):
 
 class IrcThread (threading.Thread):
     def __init__(self):
-        global s
-
-        threading.Thread.__init__(self)
-
-        # to connect to the irc you'll need an oauth code for your account as a "PASS" when you connect
-
-        s = socket.socket()
-        s.connect(("irc.twitch.tv", 6667))
-        s.send("USER link_7777\r\n".encode("utf-8"))
-        s.send("PASS oauth:Redacted oauth token\r\n".encode("utf-8"))
-        s.send("NICK link_7777\r\n".encode("utf-8"))
-        s.send("JOIN #link_7777\r\n".encode("utf-8"))
-        #s.send("JOIN #themexicanrunner\r\n".encode("utf-8"))
-        s.send("CAP REQ :twitch.tv/commands\r\n".encode("utf-8"))
-        s.send("CAP REQ :twitch.tv/tags\r\n".encode("utf-8"))
-
-        s.send("PRIVMSG #link_7777 :bot has joined\r\n".encode("utf-8"))
+        threading.Thread.__init__(self, daemon=True)
         self.running = True
+        self.connected = False
+        self.reset = threading.Event()
 
     def stop(self):
         self.running = False
 
+    def reconnect(self):
+        self.reset.set()
+
     def run(self):
-        global buff
-        global bitnes
-        global s
-
+        delay = 1
         while self.running:
-            lines = []
-            time.sleep(1)
-            dataReady = select.select([s], [], [], 0)
-            if dataReady[0]:
-                try:
-                    buff = buff + dataReady[0][0].recv(4096).decode('utf-8', "ignore")
-                    match = re.search('^PING', buff)
-                    if not match:
-                        buffStr = buff.encode(sys.stdout.encoding, errors='replace')
-                        if buffStr != '':
-                            print(buff.encode(sys.stdout.encoding, errors='replace'))
-                    lines = buff.split("\n")
-                    buff = lines.pop()
-                except socket.error:
-                    print(socket.error)
-            else:
-               next
+            started = time.time()
+            try:
+                self.session()
+            except OSError as e:
+                print("IRC connection problem: %r" % e)
+            self.disconnect()
+            if not self.running:
+                break
+            delay = 1 if time.time() - started > 60 else min(delay * 2, 60)
+            print("IRC reconnecting in %ds" % delay)
+            time.sleep(delay)
 
-            #print(lines)
+    def disconnect(self):
+        global irc_sock
+        self.connected = False
+        with irc_lock:
+            if irc_sock is not None:
+                irc_sock.close()
+                irc_sock = None
 
-            for line in lines:
-                line = line.rstrip()
+    def session(self):
+        global irc_sock
+        self.reset.clear()
+        sock = socket.create_connection(("irc.twitch.tv", 6667), 15)
+        with irc_lock:
+            irc_sock = sock
+        for cmd in ("PASS oauth:Redacted oauth token", "NICK link_7777",
+                    "CAP REQ :twitch.tv/commands twitch.tv/tags", "JOIN #link_7777",
+                    "PRIVMSG #link_7777 :bot has joined"):
+            irc_send(cmd.encode("utf-8"))
+        self.connected = True
 
-                meta_dict = dict()
-                header = ''
-                data = ''
-                if line[0] == '@':
-                    line = line[1:]
-                    index2 = line.find("#link_7777")
-                    #index2 = line.find("#themexicanrunner")
-                    meta = line[:index2]
-                    data = line[index2+12:]
-                    #data = line[index2+19:]
-                    #print("message meta -> '%s'" % meta).encode(sys.stdout.encoding, errors='replace')
-                    #print("message header -> '%s'" % header).encode(sys.stdout.encoding, errors='replace')
-                    #print("message data -> '%s'" % data).encode(sys.stdout.encoding, errors='replace')
+        pending = b""
+        last_data = time.time()
+        pinged = False
+        while self.running and not self.reset.is_set():
+            if not select.select([sock], [], [], 1)[0]:
+                # a dead link can look just like a quiet chat, so ask
+                idle = time.time() - last_data
+                if idle > 90:
+                    print("IRC silent for 90s")
+                    return
+                if idle > 60 and not pinged:
+                    irc_send(b"PING :tmi.twitch.tv")
+                    pinged = True
+                continue
 
-                    meta_dict = dict(info.split('=') for info in meta.split(';'))
-
-                    #print(meta_dict)
-
-                command_list = open("irc_commands.txt")
-                for cmd in command_list.readlines():
-                    tmp = cmd.split("|")
-                    match = re.search("\:\!" + tmp[0] + "$",line)
-                    if match:
-                        msg = "PRIVMSG #link_7777 :" + tmp[1] + "\r\n"
-                        s.send(msg.encode("utf-8"))
-                command_list.close()
-
-                match = re.search('^PING', line)
-                if match:
-                    s.send("PONG :tmi.twitch.tv\r\n".encode("utf-8"))
-
-                if 'bits' in meta_dict:
-                    message = "PRIVMSG #link_7777:" + meta_dict['display-name'] + " thank you for the " + meta_dict['bits'] + " bits!\r\n"
-                    s.send(message.encode("utf-8"))
-                    if 'sent-ts' in meta_dict:
-                        #print('sent-ts')
-                        UpdateBits(meta_dict['sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
-                    elif 'tmi-sent-ts' in meta_dict:
-                        #print('tmi-sent-ts')
-                        UpdateBits(meta_dict['tmi-sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
-                    else:
-                        #print('none')
-                        UpdateBits('0', meta_dict['display-name'], int(meta_dict['bits']))
-
-                match = re.search('jtv\!.*link_7777 :(.*) is now auto.*to (.*) viewers', line)
-                if match:
-                    #print(match.group(0))
-                    bitnes.host_alert(match.group(1), int(match.group(2)), True)
-                match = re.search('jtv\!.*link_7777 :(.*) is now host.*to (.*) viewers', line)
-                if match:
-                    #print(match.group(0))
-                    bitnes.host_alert(match.group(1), int(match.group(2)), False)
-                match = re.search('jtv\!.*link_7777 :(.*) is now hosting you\.', line)
-                if match:
-                    #print(match.group(0))
-                    bitnes.host_alert(match.group(1), 0, False)
-
-                if 'msg-id' in meta_dict:
-                    if meta_dict['msg-id'] == 'raid':
-                        bitnes.add_notification([meta_dict['display-name'], meta_dict['msg-param-viewerCount'] + " viewer RAID!"])
-
-                #if 'msg-id' in meta_dict:
-                #    if meta_dict['msg-id'] == 'sub' or meta_dict['msg-id'] == 'resub':
-                #        subList = [meta_dict['display-name'], "is now a " + meta_dict['msg-param-cumulative-months'] + " month", "subscriber "]
-                #        if meta_dict['msg-param-sub-plan'] == 'Prime':
-                #            subList[2] += "with Prime"
-                #        if meta_dict['msg-param-sub-plan'] == '1000':
-                #            subList[2] += "at $4.99"
-                #        if meta_dict['msg-param-sub-plan'] == '2000':
-                #            subList[2] += "at $9.99"
-                #        if meta_dict['msg-param-sub-plan'] == '3000':
-                #            subList[2] += "at $24.99"
-                #        bitnes.add_notification(subList)
-                #    if meta_dict['msg-id'] == 'raid':
-                #        bitnes.add_notification([meta_dict['display-name'], meta_dict['msg-param-viewerCount'] + " viewer RAID!"])
-                    #if meta_dict['msg-id'] == 'ritual':
-                    #    new_chatter is the only valid value so far, which seems useless
-
-                if data == '':
+            chunk = sock.recv(4096)
+            if not chunk:
+                # this was the endless '' in your console
+                print("IRC closed by server")
+                return
+            last_data, pinged = time.time(), False
+            pending += chunk
+            lines = pending.split(b"\n")
+            pending = lines.pop()
+            for raw in lines:
+                line = raw.decode('utf-8', 'ignore').rstrip()
+                if not line:
                     continue
+                print(line.encode(sys.stdout.encoding or 'utf-8', errors='replace'))
+                if line.endswith('tmi.twitch.tv RECONNECT'):
+                    return
+                try:
+                    self.handle_line(line)
+                except Exception as e:
+                    # one odd message or failed API call must not kill the thread
+                    print("Error handling chat line: %r" % e)
 
-                match = re.search('^\!commands', data)
-                if match:
-                    message = "PRIVMSG #link_7777 :Commands: !new !title !time !left !remaining !mute !unmute !raid !unraid !timeout !notification"
+    def handle_line(self, line):
+        global bitnes
+        line = line.rstrip()
 
-                    command_list = open("irc_commands.txt")
-                    for cmd in command_list.readlines():
-                        tmp = cmd.split("|")
-                        message = message + " !" + tmp[0]
-                    command_list.close()
-                    message = message + "\r\n"
+        meta_dict = dict()
+        header = ''
+        data = ''
+        if line.startswith('@'):
+            line = line[1:]
+            index2 = line.find("#link_7777")
+            #index2 = line.find("#themexicanrunner")
+            meta = line[:index2]
+            data = line[index2+12:]
+            #data = line[index2+19:]
+            #print("message meta -> '%s'" % meta).encode(sys.stdout.encoding, errors='replace')
+            #print("message header -> '%s'" % header).encode(sys.stdout.encoding, errors='replace')
+            #print("message data -> '%s'" % data).encode(sys.stdout.encoding, errors='replace')
 
-                    s.send(message.encode("utf-8"))
+            meta_dict = dict(info.split('=', 1) for info in meta.split(';'))
 
-                match = re.search('^\!time', data)
-                if match:
-                    start_time = GetTime()
-                    if start_time == None:
-                        s.send("PRIVMSG #link_7777 :This stream is not live\r\n".encode("utf-8"))
-                    else:
-                        s.send(("PRIVMSG #link_7777 :This stream has been live since " + start_time + "\r\n").encode("utf-8"))
+            #print(meta_dict)
 
-                if 'display-name' in meta_dict and meta_dict['display-name'] == 'link_7777':
-                    #Restricted commands
+        command_list = open("irc_commands.txt")
+        for cmd in command_list.readlines():
+            tmp = cmd.split("|")
+            match = re.search("\:\!" + tmp[0] + "$",line)
+            if match:
+                msg = "PRIVMSG #link_7777 :" + tmp[1] + "\r\n"
+                irc_send(msg.encode("utf-8"))
+        command_list.close()
 
-                    match = re.search('^\!title\s(.*)', data)
-                    if match and meta_dict['display-name'] == 'link_7777':
-                        UpdateTitle(match.group(1))
+        match = re.search('^PING', line)
+        if match:
+            irc_send("PONG :tmi.twitch.tv\r\n".encode("utf-8"))
 
-                    match = re.search('^\!game\s(.*)', data)
-                    if match:
-                        if match.group(1) == 'Z2':
-                            UpdateGame('Zelda II: The Adventure of Link')
-                        else:
-                            UpdateGame(match.group(1))
+        if 'bits' in meta_dict:
+            message = "PRIVMSG #link_7777:" + meta_dict['display-name'] + " thank you for the " + meta_dict['bits'] + " bits!\r\n"
+            irc_send(message.encode("utf-8"))
+            if 'sent-ts' in meta_dict:
+                #print('sent-ts')
+                UpdateBits(meta_dict['sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
+            elif 'tmi-sent-ts' in meta_dict:
+                #print('tmi-sent-ts')
+                UpdateBits(meta_dict['tmi-sent-ts'], meta_dict['display-name'], int(meta_dict['bits']))
+            else:
+                #print('none')
+                UpdateBits('0', meta_dict['display-name'], int(meta_dict['bits']))
 
-                    match = re.search('^!bittest\s(.*)\s(.*)', data)
-                    if match:
-                        bitnes.add_bits(match.group(1), int(match.group(2)), 1)
+        match = re.search('jtv\!.*link_7777 :(.*) is now auto.*to (.*) viewers', line)
+        if match:
+            #print(match.group(0))
+            bitnes.host_alert(match.group(1), int(match.group(2)), True)
+        match = re.search('jtv\!.*link_7777 :(.*) is now host.*to (.*) viewers', line)
+        if match:
+            #print(match.group(0))
+            bitnes.host_alert(match.group(1), int(match.group(2)), False)
+        match = re.search('jtv\!.*link_7777 :(.*) is now hosting you\.', line)
+        if match:
+            #print(match.group(0))
+            bitnes.host_alert(match.group(1), 0, False)
 
-                    match = re.search('^!notification\s(.*)', data)
-                    if match:
-                        testList = match.group(1).split(',')
-                        bitnes.add_notification(testList)
+        if 'msg-id' in meta_dict:
+            if meta_dict['msg-id'] == 'raid':
+                bitnes.add_notification([meta_dict['display-name'], meta_dict['msg-param-viewerCount'] + " viewer RAID!"])
 
-                    match = re.search('^\!mute', data)
-                    if match:
-                        bitnes.mute()
-                        s.send("PRIVMSG #link_7777 :Widget muted\r\n".encode("utf-8"))
+        #if 'msg-id' in meta_dict:
+        #    if meta_dict['msg-id'] == 'sub' or meta_dict['msg-id'] == 'resub':
+        #        subList = [meta_dict['display-name'], "is now a " + meta_dict['msg-param-cumulative-months'] + " month", "subscriber "]
+        #        if meta_dict['msg-param-sub-plan'] == 'Prime':
+        #            subList[2] += "with Prime"
+        #        if meta_dict['msg-param-sub-plan'] == '1000':
+        #            subList[2] += "at $4.99"
+        #        if meta_dict['msg-param-sub-plan'] == '2000':
+        #            subList[2] += "at $9.99"
+        #        if meta_dict['msg-param-sub-plan'] == '3000':
+        #            subList[2] += "at $24.99"
+        #        bitnes.add_notification(subList)
+        #    if meta_dict['msg-id'] == 'raid':
+        #        bitnes.add_notification([meta_dict['display-name'], meta_dict['msg-param-viewerCount'] + " viewer RAID!"])
+            #if meta_dict['msg-id'] == 'ritual':
+            #    new_chatter is the only valid value so far, which seems useless
 
-                    match = re.search('^\!unmute', data)
-                    if match:
-                        bitnes.unmute()
-                        s.send("PRIVMSG #link_7777 :Widget unmuted\r\n".encode("utf-8"))
+        if data == '':
+            return
 
-                    match = re.search('^\!raid\s(.*)', data)
-                    if match:
-                        result = Raid(match.group(1))
-                        s.send(("PRIVMSG #link_7777 :Raid started at " + result + "\r\n").encode("utf-8"))
+        match = re.search('^\!commands', data)
+        if match:
+            message = "PRIVMSG #link_7777 :Commands: !new !title !time !left !remaining !mute !unmute !raid !unraid !timeout !notification"
 
-                    match = re.search('^\!unraid', data)
-                    if match:
-                        s.send("PRIVMSG #link_7777 :/unraid\r\n".encode("utf-8"))
-                        s.send("PRIVMSG #link_7777 :Exited raid mode\r\n".encode("utf-8"))
+            command_list = open("irc_commands.txt")
+            for cmd in command_list.readlines():
+                tmp = cmd.split("|")
+                message = message + " !" + tmp[0]
+            command_list.close()
+            message = message + "\r\n"
 
-                    match = re.search('^\!timeout\s(.*)\s(.*)', data)
-                    if match:
-                        s.send(("PRIVMSG #link_7777 :/timeout " + match.group(1) + " " + match.group(2) + "\r\n").encode("utf-8"))
-                        s.send(("PRIVMSG #link_7777 :" + match.group(1) + " timed out for " + match.group(2) + "seconds\r\n").encode("utf-8"))
+            irc_send(message.encode("utf-8"))
 
-                match = re.search('^\!title$', data)
-                if match:
-                    GetTitle()
+        match = re.search('^\!time', data)
+        if match:
+            start_time = GetTime()
+            if start_time == None:
+                irc_send("PRIVMSG #link_7777 :This stream is not live\r\n".encode("utf-8"))
+            else:
+                irc_send(("PRIVMSG #link_7777 :This stream has been live since " + start_time + "\r\n").encode("utf-8"))
 
-                match = re.search('^\!game$', data)
-                if match:
-                    GetGame()
+        if 'display-name' in meta_dict and meta_dict['display-name'] == 'link_7777':
+            #Restricted commands
 
-                match = re.search('^\!left', data)
-                if match:
-                    tmp_line = "PRIVMSG #link_7777 :%d bits remaining (%d/%d)\r\n" % (bitnes.get_current_image_count() - bitnes.get_current_partial_count(),bitnes.get_current_partial_count(),bitnes.get_current_image_count())
-                    s.send(tmp_line.encode("utf-8"))
+            match = re.search('^\!title\s(.*)', data)
+            if match and meta_dict['display-name'] == 'link_7777':
+                UpdateTitle(match.group(1))
 
-                match = re.search('^\!remaining', data)
-                if match:
-                    tmp_line = "PRIVMSG #link_7777 :%d bits remaining (%d/%d)\r\n" % (bitnes.get_current_image_count() - bitnes.get_current_partial_count(),bitnes.get_current_partial_count(),bitnes.get_current_image_count())
-                    s.send(tmp_line.encode("utf-8"))
+            match = re.search('^\!game\s(.*)', data)
+            if match:
+                if match.group(1) == 'Z2':
+                    UpdateGame('Zelda II: The Adventure of Link')
+                else:
+                    UpdateGame(match.group(1))
+
+            match = re.search('^!bittest\s(.*)\s(.*)', data)
+            if match:
+                bitnes.add_bits(match.group(1), int(match.group(2)), 1)
+
+            match = re.search('^!notification\s(.*)', data)
+            if match:
+                testList = match.group(1).split(',')
+                bitnes.add_notification(testList)
+
+            match = re.search('^\!mute', data)
+            if match:
+                bitnes.mute()
+                irc_send("PRIVMSG #link_7777 :Widget muted\r\n".encode("utf-8"))
+
+            match = re.search('^\!unmute', data)
+            if match:
+                bitnes.unmute()
+                irc_send("PRIVMSG #link_7777 :Widget unmuted\r\n".encode("utf-8"))
+
+            match = re.search('^\!raid\s(.*)', data)
+            if match:
+                result = Raid(match.group(1))
+                irc_send(("PRIVMSG #link_7777 :Raid started at " + result + "\r\n").encode("utf-8"))
+
+            match = re.search('^\!unraid', data)
+            if match:
+                irc_send("PRIVMSG #link_7777 :/unraid\r\n".encode("utf-8"))
+                irc_send("PRIVMSG #link_7777 :Exited raid mode\r\n".encode("utf-8"))
+
+            match = re.search('^\!timeout\s(.*)\s(.*)', data)
+            if match:
+                irc_send(("PRIVMSG #link_7777 :/timeout " + match.group(1) + " " + match.group(2) + "\r\n").encode("utf-8"))
+                irc_send(("PRIVMSG #link_7777 :" + match.group(1) + " timed out for " + match.group(2) + "seconds\r\n").encode("utf-8"))
+
+        match = re.search('^\!title$', data)
+        if match:
+            GetTitle()
+
+        match = re.search('^\!game$', data)
+        if match:
+            GetGame()
+
+        match = re.search('^\!left', data)
+        if match:
+            tmp_line = "PRIVMSG #link_7777 :%d bits remaining (%d/%d)\r\n" % (bitnes.get_current_image_count() - bitnes.get_current_partial_count(),bitnes.get_current_partial_count(),bitnes.get_current_image_count())
+            irc_send(tmp_line.encode("utf-8"))
+
+        match = re.search('^\!remaining', data)
+        if match:
+            tmp_line = "PRIVMSG #link_7777 :%d bits remaining (%d/%d)\r\n" % (bitnes.get_current_image_count() - bitnes.get_current_partial_count(),bitnes.get_current_partial_count(),bitnes.get_current_image_count())
+            irc_send(tmp_line.encode("utf-8"))
 
 class BitNesCollection:
     global screen
@@ -1290,16 +1409,9 @@ class BitNesCollection:
         self.notificationAnimationImage = NesImageLibrary[self.currentImageIndex]['image'].copy()
         self.randomImageNum = 0
         self.muted = 0
-        self.subscriptionTimeout = 604800*8
 
         #screen.blit(background, (0,0))
         self.draw()
-
-    def subscriptionTick(self):
-        self.subscriptionTimeout -= 1
-        if self.subscriptionTimeout == 0:
-            RenewRequestNotifications()
-            self.subscriptionTimeout = 604800*8
 
     def mute(self):
         self.muted = 1
@@ -1777,78 +1889,9 @@ class BitNesCollection:
 irc_thread = IrcThread()
 irc_thread.start()
 
-http_thread = HttpThread()
-http_thread.start()
 
 search_thread = SearchThread()
 search_thread.start()
-
-def GetAppAccessToken():
-    token = ''
-    info = { 'client_id': CLIENT_ID,
-             'client_secret': SUB_SECRET,
-             'grant_type': 'client_credentials',
-             'scope': 'channel:read:subscriptions bits:read channel:read:hype_train channel:manage:broadcast channel:manage:raids'
-           }
-    data = urllib.parse.urlencode(info).encode("utf-8")
-    req = urllib.request.Request('https://id.twitch.tv/oauth2/token', data)
-    req.get_method = lambda: 'POST'
-    res = ''
-    try:
-        res = urllib.request.urlopen(req)
-    except urllib.error.HTTPError as e:
-        print(e.read())
-        print(e.read().decode())
-    if res != '':
-        read_res = res.read()
-        print(read_res)
-        str_res = read_res.decode('utf-8')
-        json_res = json.loads(str_res)
-        token = json_res['access_token']
-
-    return token
-
-def NewRequestNotifications(sub_type):
-    if(sub_type == 'channel.raid'):
-        info = { 'type': sub_type,
-                 'version': '1',
-                 'condition': { 'to_broadcaster_user_id': USER_ID
-                              },
-                 'transport': { 'method': 'webhook',
-                                'callback': DOMAIN,
-                                'secret': SUB_SECRET
-                              }
-               }
-    else:
-        info = { 'type': sub_type,
-                 'version': '1',
-                 'condition': { 'broadcaster_user_id': USER_ID
-                              },
-                 'transport': { 'method': 'webhook',
-                                'callback': DOMAIN,
-                                'secret': SUB_SECRET
-                              }
-               }
-    print(info)
-    #data = urllib.parse.urlencode(json.dumps(info)).encode("utf-8")
-    data = json.dumps(info).encode("utf-8")
-    req = urllib.request.Request('https://api.twitch.tv/helix/eventsub/subscriptions', data)
-    req.add_header('Client-ID',CLIENT_ID)
-    req.add_header('Authorization',"Bearer " + AppAccessToken)
-    req.add_header('Content-Type',"application/json")
-    #print(len(data))
-    #req.add_header('Content-Length',len(data))
-    req.get_method = lambda: 'POST'
-    res = ''
-    try:
-        res = urllib.request.urlopen(req)
-    except urllib.error.HTTPError as e:
-        print(e.read())
-        print(e.read().decode())
-    if res != '':
-        print(res.info())
-        print(res.read())
-    print("Requested %s\n" % sub_type)
 
 def GetUserId(user):
     req = urllib.request.Request('https://api.twitch.tv/helix/users?login=' + user)
@@ -1932,12 +1975,12 @@ def getChannelByID(userID):
 
 def GetGame():
     channel = json.loads(getChannelByID(USER_ID))
-    s.send(("PRIVMSG #link_7777 :Current Game: %s\r\n" % (channel["data"][0]["game_name"])).encode("utf-8"))
+    irc_send(("PRIVMSG #link_7777 :Current Game: %s\r\n" % (channel["data"][0]["game_name"])).encode("utf-8"))
 
 def GetTitle():
     channel = json.loads(getChannelByID(USER_ID))
     print(channel)
-    s.send(("PRIVMSG #link_7777 :Current Title: %s\r\n" % (channel["data"][0]["title"])).encode("utf-8"))
+    irc_send(("PRIVMSG #link_7777 :Current Title: %s\r\n" % (channel["data"][0]["title"])).encode("utf-8"))
 
 def GetStream():
     req = urllib.request.Request('https://api.twitch.tv/helix/streams?user_id=' + urllib.parse.quote(USER_ID))
@@ -2030,20 +2073,10 @@ pygame.display.set_caption("BitNES")
 
 bitnes = BitNesCollection(bitInfo['link_7777_total_bits'])
 
-AppAccessToken = GetAppAccessToken();
 
-def RenewRequestNotifications():
-     NewRequestNotifications('channel.follow')
-     NewRequestNotifications('channel.subscribe')
-     NewRequestNotifications('channel.subscription.gift')
-     NewRequestNotifications('channel.subscription.message')
-     NewRequestNotifications('channel.cheer')
-     NewRequestNotifications('channel.raid')
-     NewRequestNotifications('channel.hype_train.begin')
-     NewRequestNotifications('channel.hype_train.progress')
-     NewRequestNotifications('channel.hype_train.end')
-
-RenewRequestNotifications();
+eventsub_thread = EventSubThread()
+eventsub_thread.start()
+last_status = None
 
 while 1:
     clock.tick(8)
@@ -2051,22 +2084,27 @@ while 1:
     bitnes.outstanding_notification_check()
     bitnes.do_animation()
     bitnes.do_notification_animation()
-    bitnes.subscriptionTick()
+    status = "BitNES"
+    if not irc_thread.connected:
+        status += " - CHAT DOWN"
+    if eventsub_thread.status:
+        status += " - ALERTS: " + eventsub_thread.status
+    if status != last_status:
+        pygame.display.set_caption(status)
+        last_status = status
     LiveAlertCheck()
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             irc_thread.stop()
-            http_thread.stop()
+            eventsub_thread.stop()
             search_thread.stop()
             quit()
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 irc_thread.stop()
-                http_thread.stop()
+                eventsub_thread.stop()
                 search_thread.stop()
                 quit()
             if event.key == pygame.K_r:
-                irc_thread.stop()
-                irc_thread = IrcThread()
-                irc_thread.start()
+                irc_thread.reconnect()
                 print("reset irc thread\n")
